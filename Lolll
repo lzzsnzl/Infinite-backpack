@@ -1,0 +1,273 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__AERO_INF_BP_UNLOAD) == "function" then pcall(env.__AERO_INF_BP_UNLOAD) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local NetworkModule, FallbackRemote
+pcall(function()
+	local net = ReplicatedStorage:WaitForChild("Modules", 10):WaitForChild("Network", 10)
+	local mod = net:FindFirstChild("Network")
+	if mod then NetworkModule = require(mod) end
+	FallbackRemote = net:FindFirstChild("RemoteEvent")
+end)
+
+local function fireServer(name, ...)
+	if NetworkModule and type(NetworkModule.FireServerConnection) == "function" then
+		NetworkModule:FireServerConnection(name, "REMOTE_EVENT", ...)
+	elseif FallbackRemote then
+		FallbackRemote:FireServer(name, ...)
+	end
+end
+
+local function triggerPrompt(prompt)
+	if not prompt or not prompt.Parent or not prompt.Enabled then return end
+	if typeof(fireproximityprompt) == "function" then
+		fireproximityprompt(prompt)
+	else
+		prompt:InputHoldBegin()
+		task.defer(function()
+			if prompt and prompt.Parent then prompt:InputHoldEnd() end
+		end)
+	end
+end
+
+local function getMatchContext()
+	local char = LocalPlayer.Character
+	if not char then return nil end
+
+	local pf = Workspace:FindFirstChild("Players")
+	local sf = pf and pf:FindFirstChild("Survivors")
+	if not sf or char.Parent ~= sf then return nil end
+
+	local mf = Workspace:FindFirstChild("Map")
+	local ingame = mf and mf:FindFirstChild("Ingame")
+	local map = ingame and ingame:FindFirstChild("Map")
+	if not map then return nil end
+
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not hum or hum.Health <= 0 or not root then return nil end
+
+	return char, root, ingame, map
+end
+
+local Enabled, Busy = false, false
+local LastAttempt, LastTick = 0, 0
+local ownedMap = {}
+local savedPos = typeof(env.__INF_BP_BTN_POS) == "UDim2" and env.__INF_BP_BTN_POS or UDim2.new(0.5, -48, 0.22, 0)
+
+local function findMatchIn(container, rootPos)
+	for _, obj in ipairs(container:GetChildren()) do
+		if obj:IsA("Tool") then
+			local myTool = ownedMap[obj.Name]
+			if myTool then
+				local iRoot = obj:FindFirstChild("ItemRoot") or obj.PrimaryPart
+				local prompt = iRoot and iRoot:FindFirstChildOfClass("ProximityPrompt")
+				if iRoot and prompt and prompt.Enabled and (iRoot.Position - rootPos).Magnitude <= 11.5 then
+					return myTool, prompt
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function performStack(existingTool, groundPrompt)
+	Busy = true
+	LastAttempt = os.clock()
+
+	task.spawn(function()
+		local char = getMatchContext()
+		if not char or not existingTool or not existingTool.Parent then
+			Busy = false
+			return
+		end
+
+		if existingTool.Parent ~= char then
+			fireServer("UpdateItemParent", existingTool)
+			local t0 = os.clock()
+			while existingTool.Parent ~= char and (os.clock() - t0) < 0.4 do
+				RunService.Heartbeat:Wait()
+			end
+		end
+
+		if existingTool.Parent == char then
+			fireServer("DropItem", existingTool)
+			local droppedPrompt
+			local tDrop = os.clock()
+			while (os.clock() - tDrop) < 0.5 do
+				local p = existingTool.Parent
+				if p and p ~= char and p.Name ~= "Backpack" then
+					local iRoot = existingTool:FindFirstChild("ItemRoot") or existingTool.PrimaryPart
+					local pr = iRoot and iRoot:FindFirstChildOfClass("ProximityPrompt")
+					if pr and pr.Enabled then
+						droppedPrompt = pr
+						break
+					end
+				end
+				RunService.Heartbeat:Wait()
+			end
+
+			if droppedPrompt then
+				triggerPrompt(groundPrompt)
+				triggerPrompt(droppedPrompt)
+			end
+		end
+
+		task.wait(0.15)
+		Busy = false
+	end)
+end
+
+local guiParent = (typeof(gethui) == "function" and gethui()) or CoreGui
+local oldGui = guiParent:FindFirstChild("AeroInfBackpackUI")
+if oldGui then oldGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "AeroInfBackpackUI"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 50
+screenGui.Parent = guiParent
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Size = UDim2.fromOffset(96, 30)
+toggleBtn.Position = savedPos
+toggleBtn.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+toggleBtn.BackgroundTransparency = 0.25
+toggleBtn.BorderSizePixel = 0
+toggleBtn.AutoButtonColor = false
+toggleBtn.Font = Enum.Font.GothamBlack
+toggleBtn.TextSize = 13
+toggleBtn.Visible = false
+toggleBtn.Parent = screenGui
+
+Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 7)
+local stroke = Instance.new("UIStroke", toggleBtn)
+stroke.Color = Color3.fromRGB(45, 45, 55)
+stroke.Thickness = 1
+stroke.Transparency = 0.4
+
+local function refreshVisual()
+	toggleBtn.Text = Enabled and "STACK: ON" or "STACK: OFF"
+	toggleBtn.TextColor3 = Enabled and Color3.fromRGB(70, 255, 110) or Color3.fromRGB(255, 85, 85)
+end
+refreshVisual()
+
+local activeInput, stateConn, startInputPos, startBtnPos, dragging = nil, nil, nil, nil, false
+
+local function endActiveInput(fireClick)
+	if not activeInput then return end
+	local wasDrag = dragging
+	if stateConn then
+		pcall(function() stateConn:Disconnect() end)
+		stateConn = nil
+	end
+	activeInput, dragging = nil, false
+	if fireClick and not wasDrag then
+		Enabled = not Enabled
+		refreshVisual()
+	end
+end
+
+local c1 = toggleBtn.InputBegan:Connect(function(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	if activeInput then
+		local st = activeInput.UserInputState
+		if st ~= Enum.UserInputState.Begin and st ~= Enum.UserInputState.Change then
+			endActiveInput(false)
+		else
+			return
+		end
+	end
+	activeInput = input
+	startInputPos = input.Position
+	startBtnPos = Vector2.new(toggleBtn.AbsolutePosition.X, toggleBtn.AbsolutePosition.Y)
+	dragging = false
+	stateConn = input.Changed:Connect(function()
+		if input ~= activeInput then return end
+		local st = input.UserInputState
+		if st == Enum.UserInputState.End then
+			endActiveInput(true)
+		elseif st == Enum.UserInputState.Cancel then
+			endActiveInput(false)
+		end
+	end)
+end)
+
+local c2 = UserInputService.InputChanged:Connect(function(input)
+	if not activeInput then return end
+	local isTouch = input == activeInput
+	local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
+	if not (isTouch or isMouse) then return end
+
+	local dx, dy = input.Position.X - startInputPos.X, input.Position.Y - startInputPos.Y
+	if not dragging and (dx * dx + dy * dy) >= 144 then dragging = true end
+	if dragging then
+		local cam = Workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		savedPos = UDim2.fromOffset(
+			math.clamp(startBtnPos.X + dx, 4, vp.X - toggleBtn.AbsoluteSize.X - 4),
+			math.clamp(startBtnPos.Y + dy, 4, vp.Y - toggleBtn.AbsoluteSize.Y - 4)
+		)
+		env.__INF_BP_BTN_POS = savedPos
+		toggleBtn.Position = savedPos
+	end
+end)
+
+local c3 = UserInputService.InputEnded:Connect(function(input)
+	if input == activeInput then endActiveInput(true) end
+end)
+
+local hbConn = RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	if (now - LastTick) < 0.1 then return end
+	LastTick = now
+
+	local char, root, ingame, map = getMatchContext()
+	local active = char ~= nil
+	if toggleBtn.Visible ~= active then toggleBtn.Visible = active end
+	if not active or not Enabled or Busy or (now - LastAttempt) < 0.65 then return end
+
+	table.clear(ownedMap)
+	local hasAny = false
+	local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, item in ipairs(bp:GetChildren()) do
+			if item:IsA("Tool") and item.CanBeDropped then
+				ownedMap[item.Name] = item
+				hasAny = true
+			end
+		end
+	end
+	for _, item in ipairs(char:GetChildren()) do
+		if item:IsA("Tool") and item.CanBeDropped then
+			ownedMap[item.Name] = item
+			hasAny = true
+		end
+	end
+	if not hasAny then return end
+
+	local pos = root.Position
+	local myTool, prompt = findMatchIn(ingame, pos)
+	if not myTool then myTool, prompt = findMatchIn(map, pos) end
+	if myTool and prompt then performStack(myTool, prompt) end
+end)
+
+env.__AERO_INF_BP_UNLOAD = function()
+	Enabled = false
+	endActiveInput(false)
+	hbConn:Disconnect()
+	c1:Disconnect()
+	c2:Disconnect()
+	c3:Disconnect()
+	screenGui:Destroy()
+end
